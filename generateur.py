@@ -165,6 +165,32 @@ def notes_secteurs(equipe):
     return {k: sum(v) / len(v) for k, v in secteurs.items() if v}
 
 
+# Correspondance calibre (VALEUR_CALIBRE de moteur.py) -> rating 1-13 du générateur
+CALIBRE_VERS_RATING = {
+    "World Class": 13,
+    "International": 12,
+    "National": 10,
+    "Pro": 8,
+    "Semi-Pro": 5,
+    "Amateur": 3,
+}
+
+
+def generer_equipe_depuis_effectif(effectif_40, rng=None):
+    """Convertit un effectif-40 {calibre: nombre} (ex. Top 14 de Saison.py) en
+    XV de 15 Joueur : les 15 meilleurs calibres deviennent titulaires, répartis
+    au hasard sur les postes du terrain."""
+    rng = rng or random
+    ratings = []
+    for calibre, n in effectif_40.items():
+        ratings += [CALIBRE_VERS_RATING[calibre]] * n
+    ratings.sort(reverse=True)
+    titulaires = ratings[:len(POSTES_TITULAIRES)]
+    postes = POSTES_TITULAIRES[:]
+    rng.shuffle(postes)
+    return generer_equipe(rng, ratings=dict(zip(postes, titulaires)))
+
+
 class Joueur:
     def __init__(self, poste, rating, notes, rng_nom=None):
         self.poste = poste
