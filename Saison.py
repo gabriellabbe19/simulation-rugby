@@ -8,7 +8,8 @@ Created on Sat Sep 26 00:02:37 2026
 import random
 from dataclasses import dataclass, field
 
-from moteur import simuler_match
+from moteur import simuler_match, simuler_match_joueurs
+from generateur import generer_equipe_depuis_effectif
 
 
 EFFECTIFS_TOP14 = {
@@ -294,6 +295,30 @@ def enregistrer_resultat(match, journee, classement, resultats):
     appliquer_resultat(r, classement)
 
 
+def generer_effectifs_joueurs(effectifs, seed=None):
+    """Génère un XV de Joueur (generateur.py) pour chaque équipe
+    d'un dict {nom: effectif_40}."""
+    rng = random.Random(seed)
+    return {nom: generer_equipe_depuis_effectif(eff, rng) for nom, eff in effectifs.items()}
+
+
+def _jouer_match(effectif_dom, effectif_ext, dom, ext, avantage_domicile=True, avantage_demi=False):
+    """Aiguillage : XV de Joueur (liste) -> simuler_match_joueurs,
+    effectif-40 (dict de calibres) -> simuler_match."""
+    if isinstance(effectif_dom, list):
+        return simuler_match_joueurs(effectif_dom, effectif_ext, dom, ext,
+                                     avantage_domicile=avantage_domicile, avantage_demi=avantage_demi)
+    return simuler_match(effectif_dom, effectif_ext, dom, ext,
+                         avantage_domicile=avantage_domicile, avantage_demi=avantage_demi)
+
+
+def simuler_saison_joueurs(effectifs, seed=None):
+    """Saison complète avec un XV généré poste par poste pour chaque équipe
+    (au lieu des effectifs-40 par calibre)."""
+    effectifs_joueurs = generer_effectifs_joueurs(effectifs, seed=seed)
+    return simuler_saison(effectifs_joueurs, seed=seed)
+
+
 def simuler_saison(effectifs, seed=None):
     if seed is not None:
         random.seed(seed)
@@ -304,7 +329,7 @@ def simuler_saison(effectifs, seed=None):
 
     for num_journee, journee in enumerate(calendrier, start=1):
         for dom, ext in journee:
-            match = simuler_match(effectifs[dom], effectifs[ext], dom, ext)
+            match = _jouer_match(effectifs[dom], effectifs[ext], dom, ext)
             enregistrer_resultat(match, num_journee, classement, resultats)
 
     return classement, resultats
@@ -464,8 +489,8 @@ def simuler_phases_finales(classement, effectifs, seed=None):
     t1, t2, t3, t4, t5, t6 = [l.nom for l in lignes[:6]]
 
     def jouer(dom, ext, tour, avantage_domicile=True, avantage_demi=False):
-        match = simuler_match(effectifs[dom], effectifs[ext], dom, ext,
-                              avantage_domicile=avantage_domicile, avantage_demi=avantage_demi)
+        match = _jouer_match(effectifs[dom], effectifs[ext], dom, ext,
+                            avantage_domicile=avantage_domicile, avantage_demi=avantage_demi)
         match.journal.insert(0, f"=== {tour} : {dom} vs {ext} ===")
         vainqueur = dom if match.score_a > match.score_b else ext
         return match, vainqueur
