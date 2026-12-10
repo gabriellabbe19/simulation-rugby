@@ -55,10 +55,39 @@ class Match:
     stats: Stats = field(default_factory=Stats)
     cartons_a: Cartons = field(default_factory=Cartons)
     cartons_b: Cartons = field(default_factory=Cartons)
+    secteurs_a: dict = None
+    secteurs_b: dict = None
     journal: list = field(default_factory=list)
 
     def log(self, message):
         self.journal.append(f"[{self.temps}'] {message}")
+
+
+# Poids des secteurs selon le rôle attendu (notes en fin de fichier) :
+# avant = possession/pénalités, charnière = pied, arrière = marquage.
+POIDS_POSSESSION = {"avant": 3, "charniere": 2, "arriere": 1}
+POIDS_PENALITE = {"avant": 3, "charniere": 2, "arriere": 1}
+POIDS_MARQUAGE = {"avant": 1, "charniere": 2, "arriere": 3}
+
+
+def score_secteur(secteurs, poids):
+    """Moyenne pondérée (0-100) des notes de secteurs selon les poids."""
+    total = sum(poids.values())
+    return sum(secteurs[k] * poids[k] for k in poids) / total
+
+
+def taux_transformation(match, est_a):
+    s = match.secteurs_a if est_a else match.secteurs_b
+    if s and "charniere" in s:
+        return min(0.95, 0.55 + s["charniere"] / 200)
+    return 0.75
+
+
+def taux_penalite(match, est_a):
+    s = match.secteurs_a if est_a else match.secteurs_b
+    if s and "charniere" in s:
+        return min(0.95, 0.60 + s["charniere"] / 250)
+    return 0.80
 
 
 def calculer_force_equipe(effectif_40):
@@ -119,12 +148,17 @@ def choisir_action_penalite(ecart_score, temps, essais_att, essais_def):
     return "PENALITE" if random.random() < 0.75 else "PENALTOUCHE"
 
 
-def initialiser_match(equipe_a_40, equipe_b_40, nom_a, nom_b, avantage_domicile=True, avantage_demi=False):
+def initialiser_match(equipe_a_40, equipe_b_40, nom_a, nom_b, avantage_domicile=True, avantage_demi=False,
+                      forme_a=None, forme_b=None, secteurs_a=None, secteurs_b=None):
     bonus_dom = 6 if avantage_domicile else 0
     bonus_demi = 3 if avantage_demi else 0
-    forme_a = calculer_force_equipe(equipe_a_40) + bonus_dom + bonus_demi
-    forme_b = calculer_force_equipe(equipe_b_40)
-    return Match(nom_a=nom_a, nom_b=nom_b, forme_a=forme_a, forme_b=forme_b)
+    if forme_a is None:
+        forme_a = calculer_force_equipe(equipe_a_40)
+    if forme_b is None:
+        forme_b = calculer_force_equipe(equipe_b_40)
+    forme_a += bonus_dom + bonus_demi
+    return Match(nom_a=nom_a, nom_b=nom_b, forme_a=forme_a, forme_b=forme_b,
+                 secteurs_a=secteurs_a, secteurs_b=secteurs_b)
 
 
 def maj_chrono_jaunes(match, cartons, nom, duree):
@@ -143,7 +177,7 @@ def forme_effective(forme, cartons):
 
 
 def ajouter_essai(match, est_a, message):
-    points = 5 + (2 if random.random() < 0.75 else 0)
+    points = 5 + (2 if random.random() < taux_transformation(match, est_a) else 0)
     if est_a:
         match.score_a += points
         match.stats.essais_a += 1
@@ -155,7 +189,7 @@ def ajouter_essai(match, est_a, message):
 
 def tenter_penalite(match, est_a):
     nom_att = match.nom_a if est_a else match.nom_b
-    if random.random() < 0.80:
+    if random.random() < taux_penalite(match, est_a):
         if est_a:
             match.score_a += 3
             match.stats.penalites_a += 1
@@ -279,6 +313,11 @@ def simuler_action(match):
     forme_b = forme_effective(match.forme_b, match.cartons_b)
     prob_domination_a = forme_a / (forme_a + forme_b)
 
+    if match.secteurs_a and match.secteurs_b:
+        poss_a = score_secteur(match.secteurs_a, POIDS_POSSESSION)
+        poss_b = score_secteur(match.secteurs_b, POIDS_POSSESSION)
+        prob_domination_a = poss_a / (poss_a + poss_b)
+
     est_a = random.random() < prob_domination_a
     delta = (forme_a - forme_b) if est_a else (forme_b - forme_a)
 
@@ -286,6 +325,16 @@ def simuler_action(match):
     #chance_penalite = max(0.10, 0.20 + (delta * 0.003))
     chance_essai = max(0.075, 0.14 + (delta * 0.005))
     chance_penalite = max(0.11, 0.22 + (delta * 0.0033))
+
+    if match.secteurs_a and match.secteurs_b:
+        sa, sb = match.secteurs_a, match.secteurs_b
+        d_marquage = score_secteur(sa, POIDS_MARQUAGE) - score_secteur(sb, POIDS_MARQUAGE)
+        d_penalite = score_secteur(sa, POIDS_PENALITE) - score_secteur(sb, POIDS_PENALITE)
+        if not est_a:
+            d_marquage, d_penalite = -d_marquage, -d_penalite
+        chance_essai = max(0.075, chance_essai + d_marquage * 0.002)
+        chance_penalite = max(0.11, chance_penalite + d_penalite * 0.002)
+
     chance_rouge = 0.003
     chance_jaune = 0.03
     chance_drop = 0.0000001*(match.temps)**3
@@ -321,9 +370,8 @@ def afficher_journal(match):
         print(ligne)
 
 
-def simuler_match(equipe_a_40, equipe_b_40, nom_a="Équipe A", nom_b="Équipe B", avantage_domicile=True, avantage_demi=False):
-    match = initialiser_match(equipe_a_40, equipe_b_40, nom_a, nom_b, avantage_domicile=avantage_domicile, avantage_demi=avantage_demi)
-    match.journal.append(f"Le {nom_a} ({match.forme_a:.1f}) reçoit le {nom_b} ({match.forme_b:.1f}) !")
+def _jouer_match(match):
+    match.journal.append(f"Le {match.nom_a} ({match.forme_a:.1f}) reçoit le {match.nom_b} ({match.forme_b:.1f}) !")
     match.journal.append("--- DÉBUT DU MATCH ---")
 
     mi_temps_affiche = False
@@ -335,6 +383,25 @@ def simuler_match(equipe_a_40, equipe_b_40, nom_a="Équipe A", nom_b="Équipe B"
 
     conclure_match(match)
     return match
+
+
+def simuler_match(equipe_a_40, equipe_b_40, nom_a="Équipe A", nom_b="Équipe B", avantage_domicile=True, avantage_demi=False):
+    match = initialiser_match(equipe_a_40, equipe_b_40, nom_a, nom_b, avantage_domicile=avantage_domicile, avantage_demi=avantage_demi)
+    return _jouer_match(match)
+
+
+def simuler_match_joueurs(joueurs_a, joueurs_b, nom_a="Équipe A", nom_b="Équipe B", avantage_domicile=True, avantage_demi=False):
+    """Simule un match à partir de deux effectifs de Joueur (generateur.py).
+    La forme = moyenne des M ; chaque secteur (avant/charnière/arrière)
+    module la possession, les pénalités, le marquage et le pied."""
+    from generateur import notes_secteurs
+    forme_a = sum(j.moyenne_generale() for j in joueurs_a) / len(joueurs_a)
+    forme_b = sum(j.moyenne_generale() for j in joueurs_b) / len(joueurs_b)
+    match = initialiser_match(None, None, nom_a, nom_b,
+                              avantage_domicile=avantage_domicile, avantage_demi=avantage_demi,
+                              forme_a=forme_a, forme_b=forme_b,
+                              secteurs_a=notes_secteurs(joueurs_a), secteurs_b=notes_secteurs(joueurs_b))
+    return _jouer_match(match)
 
 
 # # Équipe 1 : Effectif très compétitif (Top de tableau)

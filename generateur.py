@@ -138,6 +138,32 @@ FAMILLES = {
     "ailier": "arriere", "arriere": "arriere",
 }
 
+# XV de départ (15 titulaires), dans l'ordre du terrain
+POSTES_TITULAIRES = [
+    "pilier gauche", "talonneur", "pilier droit",
+    "numero 4", "numero 5", "flanker 6/7", "flanker 6/7", "numero 8",
+    "demi de melee", "demi douverture",
+    "premier centre", "deuxieme centre", "ailier", "ailier", "arriere",
+]
+
+
+def generer_equipe(rng=None, ratings=None):
+    """Génère un XV de 15 titulaires. `ratings` : dict optionnel
+    {poste: rating 1-13} ; les postes absents tirent leur rating au sort."""
+    rng = rng or random
+    ratings = ratings or {}
+    return [generer_joueur(poste, ratings.get(poste) or tirer_rating(rng), rng)
+            for poste in POSTES_TITULAIRES]
+
+
+def notes_secteurs(equipe):
+    """Agrège un effectif en notes par secteur (avant / charnière / arrière) :
+    moyenne des moyennes générales M des joueurs du secteur."""
+    secteurs = {"avant": [], "charniere": [], "arriere": []}
+    for j in equipe:
+        secteurs[j.famille()].append(j.moyenne_generale())
+    return {k: sum(v) / len(v) for k, v in secteurs.items() if v}
+
 
 class Joueur:
     def __init__(self, poste, rating, notes, rng_nom=None):
