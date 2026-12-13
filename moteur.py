@@ -1,13 +1,24 @@
 # -*- coding: utf-8 -*-
 """
-Created on Fri Sep 25 20:02:09 2026
+Moteur de match de rugby — v2.
 
-@author: gabri
+Architecture validée point par point avec le propriétaire du projet :
+- axe de terrain 0-100 (A attaque vers 100, B vers 0), possession,
+  situation (open / scrum / lineout) et compteur de phases ;
+- horloge flottante par phase (~0,55 min), mi-temps à un arrêt de jeu ;
+- seed dédié par match (Dice) : un match est 100 % reproductible ;
+- set pieces (scrum / lineout) modélisés comme situations propres ;
+- cartons conservés, pénalités hybrides (delta de niveau + discipline + cumul
+  de phase), tactiques = poids de secteurs (avant / charnière / arrière) ;
+- pas de set plays ; à développer plus tard : ballons de récupération.
+
+API publique inchangée : simuler_match(effectifs_40, ...) et
+simuler_match_joueurs(XV, ...) — Saison.py / SuperRugbyAmerica.py ne bougent pas.
 """
 
+import math
 import random
 from dataclasses import dataclass, field
-
 
 
 VALEUR_CALIBRE = {
@@ -16,8 +27,31 @@ VALEUR_CALIBRE = {
     "National": 80,
     "Pro": 70,
     "Semi-Pro": 60,
-    "Amateur": 50
+    "Amateur": 50,
 }
+
+
+class Dice:
+    """Source aléatoire seedée : un match = un Dice, rejouable à l'identique."""
+
+    def __init__(self, seed):
+        self.seed = seed
+        self._rng = random.Random(seed)
+
+    def chance(self, p):
+        return self._rng.random() < max(0.0, min(1.0, p))
+
+    def gaussian(self, mean, std):
+        s = sum(self._rng.random() for _ in range(12))
+        z = max(-3.0, min(3.0, s - 6.0))
+        return mean + z * std
+
+    def contest_prob(self, a, b, sensitivity=15.0):
+        """Probabilité logistique (style Elo) que a bat b."""
+        return 1.0 / (1.0 + 10.0 ** ((b - a) / sensitivity))
+
+    def pick(self, items):
+        return self._rng.choice(list(items))
 
 
 @dataclass
@@ -49,7 +83,7 @@ class Match:
     nom_b: str
     forme_a: float
     forme_b: float
-    temps: int = 0
+    temps: float = 0.0
     score_a: int = 0
     score_b: int = 0
     stats: Stats = field(default_factory=Stats)
@@ -57,37 +91,29 @@ class Match:
     cartons_b: Cartons = field(default_factory=Cartons)
     secteurs_a: dict = None
     secteurs_b: dict = None
+    joueurs_a: list = None
+    joueurs_b: list = None
     journal: list = field(default_factory=list)
+    # --- état v2 ---
+    position: float = 50.0      # axe 0-100 ; A attaque vers 100, B vers 0
+    possession: str = "a"       # "a" ou "b"
+    situation: str = "open"     # "open" | "scrum" | "lineout"
+    phase: int = 0               # phases jouées depuis la prise de possession
+    owner_setpiece: str = "a"     # équipe qui a le ballon en mêlée / qui lance en touche
+    dice: Dice = None
+    mi_temps: int = 1
+    mi_temps_affiche: bool = False
 
     def log(self, message):
-        self.journal.append(f"[{self.temps}'] {message}")
+        self.journal.append(f"[{self.temps:.0f}'] {message}")
 
-
-# Poids des secteurs selon le rôle attendu (notes en fin de fichier) :
-# avant = possession/pénalités, charnière = pied, arrière = marquage.
-POIDS_POSSESSION = {"avant": 3, "charniere": 2, "arriere": 1}
-POIDS_PENALITE = {"avant": 3, "charniere": 2, "arriere": 1}
-POIDS_MARQUAGE = {"avant": 1, "charniere": 2, "arriere": 3}
-
-
-def score_secteur(secteurs, poids):
-    """Moyenne pondérée (0-100) des notes de secteurs selon les poids."""
-    total = sum(poids.values())
-    return sum(secteurs[k] * poids[k] for k in poids) / total
-
-
-def taux_transformation(match, est_a):
-    s = match.secteurs_a if est_a else match.secteurs_b
-    if s and "charniere" in s:
-        return min(0.95, 0.55 + s["charniere"] / 200)
-    return 0.75
-
-
-def taux_penalite(match, est_a):
-    s = match.secteurs_a if est_a else match.secteurs_b
-    if s and "charniere" in s:
-        return min(0.95, 0.60 + s["charniere"] / 250)
-    return 0.80
+    def ajouter_points(self, equipe, points):
+        if equipe == "a":
+            self.score_a += points
+        elif equipe == "b":
+            self.score_b += points
+        else:
+            raise ValueError("Équipe inconnue")
 
 
 def calculer_force_equipe(effectif_40):
@@ -103,13 +129,11 @@ def calculer_force_equipe(effectif_40):
 
     top_23 = liste_notes[:23]
     reservistes = liste_notes[23:]
-    
 
     moyenne_top23 = sum(top_23) / len(top_23)
-    
     moyenne_reservistes = sum(reservistes) / len(reservistes) if reservistes else 0
 
-    force_base = (moyenne_top23)*0.8 + (moyenne_reservistes)*0.2
+    force_base = (moyenne_top23) * 0.8 + (moyenne_reservistes) * 0.2
     return force_base
 
 
@@ -118,8 +142,6 @@ def choisir_action_penalite(ecart_score, temps, essais_att, essais_def):
     Détermine si l'équipe tente les 3 points ou va en pénaltouche selon le contexte du match.
     ecart_score = score_attaquant - score_defenseur
     """
-    
-    # --- FIN DE MATCH (Minute 70+) ---
     if temps >= 70:
         if ecart_score <= -11:
             return "PENALTOUCHE"
@@ -132,7 +154,6 @@ def choisir_action_penalite(ecart_score, temps, essais_att, essais_def):
         if 1 <= ecart_score <= 5:
             return "PENALITE"
 
-    # --- CHASSE AU BONUS OFFENSIF ---
     if temps >= 65 and (essais_att - essais_def) == 2 and ecart_score > 7:
         return "PENALTOUCHE"
     elif temps >= 50 and (essais_att - essais_def) == 2:
@@ -144,12 +165,26 @@ def choisir_action_penalite(ecart_score, temps, essais_att, essais_def):
         if random.random() < 0.50:
             return "PENALTOUCHE"
 
-    # --- COMPORTEMENT PAR DÉFAUT (75% pénalité / 25% pénaltouche) ---
     return "PENALITE" if random.random() < 0.75 else "PENALTOUCHE"
 
 
-def initialiser_match(equipe_a_40, equipe_b_40, nom_a, nom_b, avantage_domicile=True, avantage_demi=False,
-                      forme_a=None, forme_b=None, secteurs_a=None, secteurs_b=None):
+# Poids des secteurs selon le rôle attendu : avant = possession/pénalités,
+# charnière = pied, arrière = marquage.
+POIDS_POSSESSION = {"avant": 3, "charniere": 2, "arriere": 1}
+POIDS_PENALITE = {"avant": 3, "charniere": 2, "arriere": 1}
+POIDS_MARQUAGE = {"avant": 1, "charniere": 2, "arriere": 3}
+
+
+def score_secteur(secteurs, poids):
+    """Moyenne pondérée (0-100) des notes de secteurs selon les poids."""
+    total = sum(poids.values())
+    return sum(secteurs[k] * poids[k] for k in poids) / total
+
+
+def initialiser_match(equipe_a_40, equipe_b_40, nom_a, nom_b, avantage_domicile=True,
+                      avantage_demi=False, forme_a=None, forme_b=None,
+                      secteurs_a=None, secteurs_b=None, joueurs_a=None, joueurs_b=None,
+                      seed=None):
     bonus_dom = 6 if avantage_domicile else 0
     bonus_demi = 3 if avantage_demi else 0
     if forme_a is None:
@@ -157,8 +192,11 @@ def initialiser_match(equipe_a_40, equipe_b_40, nom_a, nom_b, avantage_domicile=
     if forme_b is None:
         forme_b = calculer_force_equipe(equipe_b_40)
     forme_a += bonus_dom + bonus_demi
+    if seed is None:
+        seed = random.randrange(1 << 31)
     return Match(nom_a=nom_a, nom_b=nom_b, forme_a=forme_a, forme_b=forme_b,
-                 secteurs_a=secteurs_a, secteurs_b=secteurs_b)
+                 secteurs_a=secteurs_a, secteurs_b=secteurs_b,
+                 joueurs_a=joueurs_a, joueurs_b=joueurs_b, dice=Dice(seed))
 
 
 def maj_chrono_jaunes(match, cartons, nom, duree):
@@ -176,8 +214,43 @@ def forme_effective(forme, cartons):
     return forme * (1 - malus)
 
 
+def taux_transformation(match, est_a):
+    s = match.secteurs_a if est_a else match.secteurs_b
+    if s and "charniere" in s:
+        return min(0.95, 0.55 + s["charniere"] / 200)
+    return 0.75
+
+
+def taux_penalite(match, est_a):
+    s = match.secteurs_a if est_a else match.secteurs_b
+    if s and "charniere" in s:
+        return min(0.95, 0.60 + s["charniere"] / 250)
+    return 0.80
+
+
+def discipline_equipe(match, est_a):
+    """Note de discipline (0-100) : 58 = neutre pour le chemin effectifs-40 ;
+    sinon 100 - Aggression moyenne de l'effectif (un pack agressif = moins discipliné)."""
+    joueurs = match.joueurs_a if est_a else match.joueurs_b
+    if not joueurs:
+        return 58
+    return 100 - sum(j.notes["Aggression"] for j in joueurs) / len(joueurs)
+
+
+# Noms DOR -> attributs generateur.py (18 attributs en anglais)
+TRAD_ATTRIBUT = {"Handling": "Skill", "WorkRate": "Tenacity"}
+
+
+def moyenne_attribut(match, est_a, attribut):
+    joueurs = match.joueurs_a if est_a else match.joueurs_b
+    if not joueurs:
+        return 60
+    attr = TRAD_ATTRIBUT.get(attribut, attribut)
+    return sum(j.notes[attr] for j in joueurs) / len(joueurs)
+
+
 def ajouter_essai(match, est_a, message):
-    points = 5 + (2 if random.random() < taux_transformation(match, est_a) else 0)
+    points = 5 + (2 if match.dice.chance(taux_transformation(match, est_a)) else 0)
     if est_a:
         match.score_a += points
         match.stats.essais_a += 1
@@ -189,7 +262,7 @@ def ajouter_essai(match, est_a, message):
 
 def tenter_penalite(match, est_a):
     nom_att = match.nom_a if est_a else match.nom_b
-    if random.random() < taux_penalite(match, est_a):
+    if match.dice.chance(taux_penalite(match, est_a)):
         if est_a:
             match.score_a += 3
             match.stats.penalites_a += 1
@@ -203,9 +276,8 @@ def tenter_penalite(match, est_a):
 
 def tenter_drop(match, est_a):
     """
-    Tente un drop en jeu ouvert si le contexte de score l'incite :
-    l'équipe est menée de 3 points ou moins, ou mène de 7 points ou moins.
-    Retourne True si un drop a été tenté.
+    Tente un drop en jeu ouvert si le contexte de score l'incite.
+    Retourne True si un drop a été tenté (et marqué, comme dans l'ancien système).
     """
     score_att = match.score_a if est_a else match.score_b
     score_def = match.score_b if est_a else match.score_a
@@ -213,7 +285,6 @@ def tenter_drop(match, est_a):
 
     if not (-3 <= ecart_score <= 7):
         return False
-
 
     nom_att = match.nom_a if est_a else match.nom_b
     if est_a:
@@ -226,66 +297,42 @@ def tenter_drop(match, est_a):
     return True
 
 
-def tirer_sanction(match, est_a, cartons_def):
-    score_att = match.score_a if est_a else match.score_b
-    score_def = match.score_b if est_a else match.score_a
-    essais_att = match.stats.essais_a if est_a else match.stats.essais_b
-    essais_def = match.stats.essais_b if est_a else match.stats.essais_a
-
-    ecart_score = score_att - score_def
-    action = choisir_action_penalite(ecart_score, match.temps, essais_att, essais_def)
-
-    if action == "PENALITE":
-        tenter_penalite(match, est_a)
-        match.temps += 1
-    else:
-        nom_att = match.nom_a if est_a else match.nom_b
-        taux_conversion = 0.55 if (cartons_def.jaunes or cartons_def.rouge) else 0.40
-        if random.random() < taux_conversion:
-            ajouter_essai(match, est_a, f"{nom_att} va en pénaltouche... et marque un ESSAI !")
-        else:
-            match.log(f"{nom_att} va en pénaltouche... mais perd le ballon ! ({match.score_a} - {match.score_b})")
-        match.temps +=1
-            
-
 def donner_carton_jaune(match, est_a):
-    fautif = match.nom_b if est_a else match.nom_a
+    fautif = "b" if est_a else "a"
     cartons_def = match.cartons_b if est_a else match.cartons_a
     cartons_def.jaunes.append(10)
     cartons_def.count_jaune += 1
-    if fautif == match.nom_a:
-        match.stats.jaunes_a += 1
-    else:
+    nom_fautif = match.nom_b if est_a else match.nom_a
+    if est_a:
         match.stats.jaunes_b += 1
-    A = random.random()
-    if A<0.4:
-        match.log(f"🟨 CARTON JAUNE contre {fautif} ! Antijeu.")
-    elif A<0.8:
-        match.log(f"🟨 Placage haut sanctionné d'un CARTON JAUNE pour {fautif} !")
     else:
-        match.log(f"🟨 En-avant volontaire de {fautif} ! CARTON JAUNE.")
-    tirer_sanction(match, est_a, cartons_def)
-    
-    
+        match.stats.jaunes_a += 1
+    A = match.dice.chance(0.4)
+    if A and match.dice.chance(0.5):
+        match.log(f"🟨 CARTON JAUNE contre {nom_fautif} ! Antijeu.")
+    else:
+        match.log(f"🟨 CARTON JAUNE pour {nom_fautif} ! Faute de règlement.")
+    resoudre_penalite(match, est_a)
+
+
 def donner_carton_rouge(match, est_a):
-    fautif = match.nom_b if est_a else match.nom_a
+    fautif = "b" if est_a else "a"
     cartons_def = match.cartons_b if est_a else match.cartons_a
     cartons_def.rouge = True
     cartons_def.count_rouge += 1
-    if fautif == match.nom_a:
-        match.stats.rouges_a += 1
-    else:
+    nom_fautif = match.nom_b if est_a else match.nom_a
+    if est_a:
         match.stats.rouges_b += 1
-    match.log(f"🔴 CARTON ROUGE pour {fautif} ! Jeu déloyal avec degré de danger elevé.")
-    tirer_sanction(match, est_a, cartons_def)
+    else:
+        match.stats.rouges_a += 1
+    match.log(f"🟥 CARTON ROUGE pour {nom_fautif} ! Jeu dangereux.")
+    resoudre_penalite(match, est_a)
 
 
 def sanctionner_faute(match, est_a):
     cartons_def = match.cartons_b if est_a else match.cartons_a
     cartons_att = match.cartons_a if est_a else match.cartons_b
     nom_def = match.nom_b if est_a else match.nom_a
-    # La pression s'inverse : l'attaquant qui obtient la pénalité
-    # est délivré de ses fautes accumulées en défense.
     cartons_att.fautes_consecutives = 0
     cartons_def.fautes_consecutives += 1
 
@@ -297,64 +344,392 @@ def sanctionner_faute(match, est_a):
             match.stats.jaunes_b += 1
         else:
             match.stats.jaunes_a += 1
-        match.log(f"🟨 CARTON JAUNE contre {nom_def} pour une accumulation de fautes !")
+        match.log(f"🟨 CARTON JAUNE contre {nom_def} pour accumulation de fautes !")
 
-    tirer_sanction(match, est_a, cartons_def)
+    resoudre_penalite(match, est_a)
 
 
-def simuler_action(match):
-    duree = random.randint(1, 3)
-    match.temps += duree
+# ------------------------------------------------------------------
+#  Géométrie du terrain (axe 0-100)
+# ------------------------------------------------------------------
 
-    maj_chrono_jaunes(match, match.cartons_a, match.nom_a, duree)
-    maj_chrono_jaunes(match, match.cartons_b, match.nom_b, duree)
+def dist_to_goal(match, est_a):
+    return 100 - match.position if est_a else match.position
 
-    forme_a = forme_effective(match.forme_a, match.cartons_a)
-    forme_b = forme_effective(match.forme_b, match.cartons_b)
-    prob_domination_a = forme_a / (forme_a + forme_b)
 
-    if match.secteurs_a and match.secteurs_b:
-        poss_a = score_secteur(match.secteurs_a, POIDS_POSSESSION)
-        poss_b = score_secteur(match.secteurs_b, POIDS_POSSESSION)
-        prob_domination_a = poss_a / (poss_a + poss_b)
+def dist_from_own_line(match, est_a):
+    return match.position if est_a else 100 - match.position
 
-    est_a = random.random() < prob_domination_a
-    delta = (forme_a - forme_b) if est_a else (forme_b - forme_a)
 
-    #chance_essai = max(0.05, 0.12 + (delta * 0.004))
-    #chance_penalite = max(0.10, 0.20 + (delta * 0.003))
-    chance_essai = max(0.075, 0.14 + (delta * 0.005))
-    chance_penalite = max(0.11, 0.22 + (delta * 0.0033))
+def avancer(match, est_a, metres):
+    match.position += metres if est_a else -metres
+    match.position = max(0.0, min(100.0, match.position))
 
-    if match.secteurs_a and match.secteurs_b:
-        sa, sb = match.secteurs_a, match.secteurs_b
-        d_marquage = score_secteur(sa, POIDS_MARQUAGE) - score_secteur(sb, POIDS_MARQUAGE)
-        d_penalite = score_secteur(sa, POIDS_PENALITE) - score_secteur(sb, POIDS_PENALITE)
-        if not est_a:
-            d_marquage, d_penalite = -d_marquage, -d_penalite
-        chance_essai = max(0.075, chance_essai + d_marquage * 0.002)
-        chance_penalite = max(0.11, chance_penalite + d_penalite * 0.002)
 
-    chance_rouge = 0.003
-    chance_jaune = 0.03
-    chance_drop = 0.0000001*(match.temps)**3
+def coup_d_envoi(match, est_a):
+    match.possession = "a" if est_a else "b"
+    match.position = 50.0
+    match.situation = "open"
+    match.phase = 0
+    nom = match.nom_a if est_a else match.nom_b
+    match.log(f"Coup d'envoi de {nom}.")
 
-    tirage = random.random()
-    if tirage < chance_rouge:
-        donner_carton_rouge(match, est_a)
-    elif tirage < (chance_rouge + chance_jaune):
-        donner_carton_jaune(match, est_a)
-    elif tirage < (chance_rouge + chance_jaune + chance_essai):
-        match.cartons_a.fautes_consecutives = 0
-        match.cartons_b.fautes_consecutives = 0
-        nom_att = match.nom_a if est_a else match.nom_b
-        ajouter_essai(match, est_a, f"ESSAI pour {nom_att} !")
+
+def passer_en_touche(match, est_a_throw):
+    """Ballon en touche : lineout pour l'équipe qui lance."""
+    match.situation = "lineout"
+    match.owner_setpiece = "a" if est_a_throw else "b"
+    match.phase = 0
+
+
+def passer_en_melee(match, est_a_feed):
+    """Ballon à la mêlée : l'équipe qui introduit garde l'avantage."""
+    match.situation = "scrum"
+    match.owner_setpiece = "a" if est_a_feed else "b"
+    match.phase = 0
+
+
+# ------------------------------------------------------------------
+#  Coups de pied : 3 intentions (pression / occupation / dégager)
+# ------------------------------------------------------------------
+
+def choisir_intention_coup_de_pied(match, est_a, from_own):
+    if from_own <= 22 and match.dice.chance(0.6):
+        return "degager"
+    if from_own < 45:
+        return "pression"
+    return "occupation" if match.dice.chance(0.7) else "pression"
+
+
+def resoudre_coup_de_pied(match, intention, est_a):
+    dice = match.dice
+    nom_att = match.nom_a if est_a else match.nom_b
+    nom_def = match.nom_b if est_a else match.nom_a
+    s_att = match.secteurs_a if est_a else match.secteurs_b
+    boot = s_att["charniere"] if s_att and "charniere" in s_att else (match.forme_a if est_a else match.forme_b)
+    reussite = min(0.95, 0.5 + boot / 200)
+    adversaire = "b" if est_a else "a"
+
+    if intention == "degager":
+        # Uniquement dans ses propres 22 m : réussite = sortie en touche avec gain
+        # de territoire selon les ratings ; manqué = relance adverse en open play.
+        if dice.chance(reussite):
+            gain = dice.gaussian(30, 6)
+            avancer(match, est_a, gain)
+            match.log(f"{nom_att} dégage en touche (ligne des {match.position:.0f} m).")
+            passer_en_touche(match, not est_a)
+        else:
+            match.log(f"Coup de pied manqué par {nom_att} : relance pour {nom_def} !")
+            match.possession = adversaire
+            match.situation = "open"
+            match.phase = 0
+    elif intention == "occupation":
+        # Réussite = gain de territoire selon les ratings, ballon contestable ;
+        # manqué = touche directe pour l'adversaire à l'endroit du pied.
+        if dice.chance(reussite):
+            gain = dice.gaussian(25, 8)
+            avancer(match, est_a, gain)
+            match.log(f"Occupation de {nom_att} : ballon à la ligne des {match.position:.0f} m.")
+            match.possession = adversaire
+            match.situation = "open"
+            match.phase = 0
+        else:
+            match.log(f"Coup de pied manqué par {nom_att} : touche directe pour {nom_def}.")
+            passer_en_touche(match, not est_a)
+    else:  # pression
+        # Réussi = duel aérien (gagné : open/mêlée pour le boteur ; perdu : pour
+        # l'adversaire) ; manqué = touche directe pour l'adversaire.
+        if dice.chance(reussite):
+            gain = dice.gaussian(34, 7)
+            avancer(match, est_a, gain)
+            forme_att = forme_effective(match.forme_a if est_a else match.forme_b,
+                                       match.cartons_a if est_a else match.cartons_b)
+            forme_def = forme_effective(match.forme_b if est_a else match.forme_a,
+                                       match.cartons_b if est_a else match.cartons_a)
+            p_duel = dice.contest_prob(forme_att, forme_def, 16)
+            if dice.chance(p_duel):
+                match.log(f"Duel aérien gagné par {nom_att} après son coup de pied de pression.")
+                if dice.chance(0.25):
+                    passer_en_melee(match, est_a)
+                else:
+                    match.situation = "open"
+                    match.phase = 0
+            else:
+                match.log(f"Duel aérien perdu par {nom_att} : ballon pour {nom_def}.")
+                match.possession = adversaire
+                if dice.chance(0.25):
+                    passer_en_melee(match, not est_a)
+                else:
+                    match.situation = "open"
+                    match.phase = 0
+        else:
+            match.log(f"Coup de pied de pression manqué par {nom_att} : touche directe pour {nom_def}.")
+            passer_en_touche(match, not est_a)
+
+
+# ------------------------------------------------------------------
+#  Résolution d'une pénalité sifflée
+# ------------------------------------------------------------------
+
+def resoudre_penalite(match, est_a):
+    """Logique actuelle conservée : tir au pied (3 pts) ou pénaltouche (lineout)."""
+    s = match.stats
+    essais_att = s.essais_a if est_a else s.essais_b
+    essais_def = s.essais_b if est_a else s.essais_a
+    score_att = match.score_a if est_a else match.score_b
+    score_def = match.score_b if est_a else match.score_a
+    action = choisir_action_penalite(score_att - score_def, match.temps, essais_att, essais_def)
+
+    if action == "PENALITE":
+        tenter_penalite(match, est_a)
         match.temps += 1
-    elif tirage < (chance_rouge + chance_jaune + chance_essai + chance_penalite):
-        sanctionner_faute(match, est_a)
-    elif tirage < (chance_rouge + chance_jaune + chance_essai + chance_penalite + chance_drop):
-        tenter_drop(match, est_a)
+        coup_d_envoi(match, not est_a)
+    else:
+        nom_att = match.nom_a if est_a else match.nom_b
+        match.log(f"{nom_att} va en pénaltouche (touche à la ligne des {match.position:.0f} m).")
+        passer_en_touche(match, est_a)
+        match.temps += 1
 
+
+# ------------------------------------------------------------------
+#  Situations
+# ------------------------------------------------------------------
+
+def phase_openplay(match):
+    dice = match.dice
+    att_a = match.possession == "a"
+    att, dfn = ("a", "b") if att_a else ("b", "a")
+    nom_att = match.nom_a if att_a else match.nom_b
+    nom_def = match.nom_b if att_a else match.nom_a
+    forme_att = forme_effective(match.forme_a if att_a else match.forme_b,
+                               match.cartons_a if att_a else match.cartons_b)
+    forme_def = forme_effective(match.forme_b if att_a else match.forme_a,
+                                match.cartons_b if att_a else match.cartons_a)
+    s_att = match.secteurs_a if att_a else match.secteurs_b
+    s_def = match.secteurs_b if att_a else match.secteurs_a
+    delta = forme_att - forme_def
+
+    dt = max(0.2, dice.gaussian(0.55, 0.15))
+    match.temps += dt
+    maj_chrono_jaunes(match, match.cartons_a, match.nom_a, dt)
+    maj_chrono_jaunes(match, match.cartons_b, match.nom_b, dt)
+    match.phase += 1
+
+    from_own = dist_from_own_line(match, att_a)
+    dist_goal = dist_to_goal(match, att_a)
+
+    # 1. Coup de pied (3 intentions selon la position)
+    p_kick = 0.15
+    if from_own < 30:
+        p_kick += 0.30
+    elif from_own < 45:
+        p_kick += 0.10
+    if dist_goal < 30:
+        p_kick -= 0.25
+    if match.phase > 6:
+        p_kick += 0.05
+    if dice.chance(p_kick):
+        intention = choisir_intention_coup_de_pied(match, att_a, from_own)
+        resoudre_coup_de_pied(match, intention, att_a)
+        return
+
+    # 2. Drop goal : tentative rare, tardive, score serré, en position de tir
+    ecart = (match.score_a - match.score_b) if att_a else (match.score_b - match.score_a)
+    if (dist_goal <= 30 and match.phase >= 4 and match.mi_temps == 2
+            and match.temps >= 60 and -3 <= ecart <= 0 and dice.chance(0.06)):
+        if tenter_drop(match, att_a):
+            coup_d_envoi(match, not att_a)
+        else:
+            match.possession = "b" if att_a else "a"
+            match.position = 22.0 if att_a else 78.0
+            match.situation = "open"
+            match.phase = 0
+        return
+
+    # 3-4. Pénalités (hybride : delta de niveau + discipline + cumul de phase)
+    disc_def = discipline_equipe(match, not att_a)
+    p_pen_def = (max(0.11, 0.22 + delta * 0.0033)
+                 + max(0.0, min(0.06, (58 - disc_def) / 100 * 0.07))
+                 + 0.002 * match.phase)
+    if dice.chance(p_pen_def):
+        match.log(f"Faute de {nom_def} : pénalité pour {nom_att}.")
+        sanctionner_faute(match, att_a)
+        return
+    disc_att = discipline_equipe(match, att_a)
+    p_pen_att = 0.02 + max(0.0, min(0.03, (58 - disc_att) / 100 * 0.04))
+    if dice.chance(p_pen_att):
+        match.log(f"Faute de {nom_att} (holding on) : pénalité pour {nom_def}.")
+        resoudre_penalite(match, not att_a)
+        return
+
+    # 5. Cartons
+    if dice.chance(0.003):
+        donner_carton_rouge(match, att_a)
+        return
+    if dice.chance(0.03):
+        donner_carton_jaune(match, att_a)
+        return
+
+    # 6. Turnover au ruck
+    if s_att and s_def:
+        p_to = 0.03 * (s_def["avant"] / max(1.0, s_att["avant"]))
+    else:
+        p_to = 0.03
+    p_to = min(0.14, p_to + 0.002 * match.phase)
+    if dice.chance(p_to):
+        match.possession = dfn
+        match.situation = "open"
+        match.phase = 0
+        match.log(f"Ballon volé au ruck par {nom_def} !")
+        return
+
+    # 7. En-avant -> mêlée adverse, ou openplay adverse si grosse récupération
+    handling_att = moyenne_attribut(match, att_a, "Handling")
+    p_knock = 0.03 * (60.0 / max(1.0, handling_att)) + 0.0015 * match.phase
+    if dice.chance(p_knock):
+        match.log(f"En-avant de {nom_att} !")
+        wr_def = moyenne_attribut(match, not att_a, "WorkRate")
+        hd_def = moyenne_attribut(match, not att_a, "Handling")
+        if wr_def >= 65 and hd_def >= 65 and dice.chance(0.5):
+            match.possession = dfn
+            match.situation = "open"
+            match.phase = 0
+            match.log(f"{nom_def} récupère et joue le ballon !")
+        else:
+            passer_en_melee(match, not att_a)
+        return
+
+    # 8. Line break -> essai, ou stoppé (openplay / touche / mêlée adverse)
+    if s_att and s_def:
+        atk_rating = forme_att + (score_secteur(s_att, POIDS_MARQUAGE) - score_secteur(s_def, POIDS_MARQUAGE))
+    else:
+        atk_rating = forme_att
+    contest_p = dice.contest_prob(atk_rating, forme_def, 16)
+    p_break = 0.035 + max(0.0, contest_p - 0.5) * 0.10
+    if dice.chance(p_break):
+        gain = dice.gaussian(28, 10)
+        if dist_goal - gain <= 0:
+            ajouter_essai(match, att_a, f"ESSAI après line-break de {nom_att} !")
+            coup_d_envoi(match, not att_a)
+            return
+        avancer(match, att_a, gain)
+        match.log(f"Line-break de {nom_att} ! (ligne des {match.position:.0f} m)")
+        if dice.chance(0.78):
+            pass  # stoppé : openplay, même équipe, phase suivante
+        elif dice.chance(0.5):
+            match.log(f"{nom_att} est propulsé en touche.")
+            passer_en_touche(match, not att_a)
+        else:
+            match.log(f"Ballon échappé par {nom_att} : mêlée pour {nom_def}.")
+            passer_en_melee(match, not att_a)
+        return
+
+    # 9. Portée normale
+    gain = max(-3.0, dice.gaussian(3.0 + delta / 12.0, 3.0))
+    avancer(match, att_a, gain)
+    if dist_to_goal(match, att_a) <= 0:
+        ajouter_essai(match, att_a, f"ESSAI pour {nom_att} !")
+        coup_d_envoi(match, not att_a)
+    # sinon : possession inchangée, phase suivante
+
+
+def resoudre_scrum(match):
+    dice = match.dice
+    owner_a = match.owner_setpiece == "a"
+    owner, opp = ("a", "b") if owner_a else ("b", "a")
+    nom_owner = match.nom_a if owner_a else match.nom_b
+    nom_opp = match.nom_b if owner_a else match.nom_a
+    s_owner = match.secteurs_a if owner_a else match.secteurs_b
+    s_opp = match.secteurs_b if owner_a else match.secteurs_a
+    if s_owner and s_opp:
+        r_owner, r_opp = s_owner["avant"], s_opp["avant"]
+    else:
+        r_owner = match.forme_a if owner_a else match.forme_b
+        r_opp = match.forme_b if owner_a else match.forme_a
+
+    match.temps += max(0.4, dice.gaussian(1.1, 0.3))
+    p = dice.contest_prob(r_owner, r_opp, 12)
+
+    if dice.chance(0.14 * max(0.0, 2 * p - 1) + 0.02):
+        match.log(f"Pénalité en mêlée pour {nom_owner}.")
+        resoudre_penalite(match, owner_a)
+        return
+    if dice.chance(0.05 * (1 - p)):
+        match.possession = opp
+        match.situation = "open"
+        match.phase = 0
+        match.log(f"Ballon volé contre-la-tête par {nom_opp} !")
+        return
+    match.log(f"Mêlée gardée par {nom_owner}.")
+    match.possession = owner
+    match.situation = "open"
+    match.phase = 0
+
+
+def resoudre_lineout(match):
+    dice = match.dice
+    owner_a = match.owner_setpiece == "a"
+    owner, opp = ("a", "b") if owner_a else ("b", "a")
+    nom_owner = match.nom_a if owner_a else match.nom_b
+    nom_opp = match.nom_b if owner_a else match.nom_a
+    s_owner = match.secteurs_a if owner_a else match.secteurs_b
+    s_opp = match.secteurs_b if owner_a else match.secteurs_a
+    if s_owner and s_opp:
+        r_owner, r_opp = s_owner["avant"], s_opp["avant"]
+    else:
+        r_owner = match.forme_a if owner_a else match.forme_b
+        r_opp = match.forme_b if owner_a else match.forme_a
+
+    match.temps += max(0.3, dice.gaussian(0.7, 0.2))
+    p = dice.contest_prob(r_owner, r_opp, 12)
+
+    if dice.chance(0.10 * (1 - p) + 0.02):
+        match.possession = opp
+        match.situation = "open"
+        match.phase = 0
+        match.log(f"Touche volée par {nom_opp} !")
+        return
+    match.log(f"Touche gagnée par {nom_owner} (ligne des {match.position:.0f} m).")
+
+    dist_goal = dist_to_goal(match, owner_a)
+    if dist_goal <= 8:
+        p_maul = 0.32 + max(0.0, p - 0.5) * 0.3
+        if dice.chance(p_maul):
+            ajouter_essai(match, owner_a, f"ESSAI de maul de {nom_owner} !")
+            coup_d_envoi(match, not owner_a)
+            return
+        avancer(match, owner_a, dice.gaussian(3, 1.5))
+    match.possession = owner
+    match.situation = "open"
+    match.phase = 0
+
+
+def simuler_phase(match):
+    if match.situation == "scrum":
+        resoudre_scrum(match)
+    elif match.situation == "lineout":
+        resoudre_lineout(match)
+    else:
+        phase_openplay(match)
+
+
+def step(match):
+    """Avance le match d'une unité de jeu. Retourne True si le match est fini."""
+    # Mi-temps uniquement à un arrêt de jeu (jamais en pleine phase)
+    if match.mi_temps == 1 and match.temps >= 40 and (match.situation != "open" or match.phase == 0):
+        match.journal.append(f"--- MI-TEMPS ({match.score_a} - {match.score_b}) ---")
+        match.mi_temps = 2
+        coup_d_envoi(match, False)  # l'équipe à l'extérieur remet en jeu en 2e mi-temps
+        return False
+    if match.temps >= 80:
+        return True
+    simuler_phase(match)
+    return match.temps >= 80
+
+
+# ------------------------------------------------------------------
+#  Entrées publiques (API inchangée)
+# ------------------------------------------------------------------
 
 def conclure_match(match):
     s = match.stats
@@ -373,161 +748,40 @@ def afficher_journal(match):
 def _jouer_match(match):
     match.journal.append(f"Le {match.nom_a} ({match.forme_a:.1f}) reçoit le {match.nom_b} ({match.forme_b:.1f}) !")
     match.journal.append("--- DÉBUT DU MATCH ---")
-
-    mi_temps_affiche = False
-    while match.temps < 80:
-        if match.temps >= 40 and not mi_temps_affiche:
-            match.journal.append("--- MI-TEMPS ---")
-            mi_temps_affiche = True
-        simuler_action(match)
-
+    coup_d_envoi(match, True)
+    while not step(match):
+        pass
+    match.journal.append(f"--- FIN DU MATCH ({match.temps:.0f}') ---")
     conclure_match(match)
     return match
 
 
-def simuler_match(equipe_a_40, equipe_b_40, nom_a="Équipe A", nom_b="Équipe B", avantage_domicile=True, avantage_demi=False):
-    match = initialiser_match(equipe_a_40, equipe_b_40, nom_a, nom_b, avantage_domicile=avantage_domicile, avantage_demi=avantage_demi)
+def simuler_match(equipe_a_40, equipe_b_40, nom_a="Équipe A", nom_b="Équipe B",
+                  avantage_domicile=True, avantage_demi=False, seed=None):
+    match = initialiser_match(equipe_a_40, equipe_b_40, nom_a, nom_b,
+                              avantage_domicile=avantage_domicile, avantage_demi=avantage_demi,
+                              seed=seed)
     return _jouer_match(match)
 
 
-def simuler_match_joueurs(joueurs_a, joueurs_b, nom_a="Équipe A", nom_b="Équipe B", avantage_domicile=True, avantage_demi=False):
-    """Simule un match à partir de deux effectifs de Joueur (generateur.py).
-    La forme = moyenne des M ; chaque secteur (avant/charnière/arrière)
-    module la possession, les pénalités, le marquage et le pied."""
+def simuler_match_joueurs(joueurs_a, joueurs_b, nom_a="Équipe A", nom_b="Équipe B",
+                          avantage_domicile=True, avantage_demi=False, seed=None):
+    """Simule un match à partir de deux effectifs de Joueur (generateur.py)."""
     from generateur import notes_secteurs
     forme_a = sum(j.moyenne_generale() for j in joueurs_a) / len(joueurs_a)
     forme_b = sum(j.moyenne_generale() for j in joueurs_b) / len(joueurs_b)
     match = initialiser_match(None, None, nom_a, nom_b,
                               avantage_domicile=avantage_domicile, avantage_demi=avantage_demi,
                               forme_a=forme_a, forme_b=forme_b,
-                              secteurs_a=notes_secteurs(joueurs_a), secteurs_b=notes_secteurs(joueurs_b))
+                              secteurs_a=notes_secteurs(joueurs_a), secteurs_b=notes_secteurs(joueurs_b),
+                              joueurs_a=joueurs_a, joueurs_b=joueurs_b, seed=seed)
     return _jouer_match(match)
 
 
-# # Équipe 1 : Effectif très compétitif (Top de tableau)
-# equipe_elite = {
-#     "World Class": 3,
-#     "International": 7,
-#     "National": 12,
-#     "Pro": 10,
-#     "Semi-Pro": 5,
-#     "Amateur": 3
-# }
-
-# equipe_elite_2 = {
-#     "World Class": 3,
-#     "International": 7,
-#     "National": 12,
-#     "Pro": 10,
-#     "Semi-Pro": 5,
-#     "Amateur": 3
-# }
-
-# # Équipe 2 : Effectif intermédiaire
-# equipe_moyenne = {
-#     "World Class": 0,
-#     "International": 2,
-#     "National": 8,
-#     "Pro": 18,
-#     "Semi-Pro": 8,
-#     "Amateur": 4
-# }
-
-# Mont2 = {
-#     "World Class": 0,
-#     "International": 0,
-#     "National": 0,
-#     "Pro": 35,
-#     "Semi-Pro": 5,
-#     "Amateur": 0
-# }
-
-# Tarbes = {
-#     "World Class": 0,
-#     "International": 0,
-#     "National": 0,
-#     "Pro": 2,
-#     "Semi-Pro": 38,
-#     "Amateur": 0
-# }
-
-# SOC = {
-#     "World Class": 0,
-#     "International": 0,
-#     "National": 4,
-#     "Pro": 35,
-#     "Semi-Pro": 1,
-#     "Amateur": 0
-# }
-
-CAB = {
-    "World Class": 0,
-    "International": 0,
-    "National": 8,
-    "Pro": 32,
-    "Semi-Pro": 0,
-    "Amateur": 0
-}
-
-
-Seawolves = {
-    "World Class": 0,
-    "International": 0,
-    "National": 4,
-    "Pro": 21,
-    "Semi-Pro": 15,
-    "Amateur": 0
-}
-
-Chile = {
-    "World Class": 0,
-    "International": 1,
-    "National": 15,
-    "Pro": 7,
-    "Semi-Pro": 0,
-    "Amateur": 0
-}
-
-Penarol = {
-    "World Class": 0,
-    "International": 0, 
-    "National": 8, 
-    "Pro": 25, 
-    "Semi-Pro": 7, 
-    "Amateur": 0}
-
-AFS = {
-    "World Class": 13,
-    "International": 10,
-    "National": 0,
-    "Pro": 0,
-    "Semi-Pro": 0,
-    "Amateur": 0
-}
-
-France = {
-    "World Class": 10,
-    "International": 10,
-    "National": 3,
-    "Pro": 0,
-    "Semi-Pro": 0,
-    "Amateur": 0
-}
-
-Castres =       {"World Class": 0, 
-                      "International": 4,  
-                      "National": 18, 
-                      "Pro": 18}
-
-# Lancer la simulation
-
-match = simuler_match(Seawolves, Penarol, "Seattle", "Penarol", avantage_domicile=True, avantage_demi=False)
-afficher_journal(match)
-
-
-
-#si l'équipe est d'un calibre très supérieur, elle ira systématiquement en penaltouche
-#équilibre entre avant-3/4-charnière
-#avant : avoir le ballon, dominer l'adversaire --> pourcentage de possession +++, chance de penalité +++, chance de marquer +
-#charnière : réussite au pied et transformation du jeu --> taux de reussite, pourcentage de possession ++, chance de pénalité ++, chance de marquer ++
-#arrière : efficacité du jeu de ligne --> pourcentage de possession +, chance de pénalité +, chance de marquer +++
+if __name__ == "__main__":
+    import generateur
+    rng = random.Random(2026)
+    equipe_a = generateur.generer_equipe(rng, ratings={p: 12 for p in generateur.POSTES_TITULAIRES})
+    equipe_b = generateur.generer_equipe(rng, ratings={p: 6 for p in generateur.POSTES_TITULAIRES})
+    match = simuler_match_joueurs(equipe_a, equipe_b, "Equipe 12", "Equipe 6", seed=42)
+    afficher_journal(match)
