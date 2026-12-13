@@ -103,6 +103,10 @@ class Match:
     dice: Dice = None
     mi_temps: int = 1
     mi_temps_affiche: bool = False
+    # Fatigue par poste : énergie 0-100 des 15 postes par équipe (ordre = POSTES_TITULAIRES)
+    energie: dict = field(default_factory=lambda: {"a": {i: 100.0 for i in range(15)},
+                                                   "b": {i: 100.0 for i in range(15)}})
+    seuils_fatigue_logues: dict = field(default_factory=lambda: {"a": set(), "b": set()})
 
     def log(self, message):
         self.journal.append(f"[{self.temps:.0f}'] {message}")
@@ -137,11 +141,14 @@ def calculer_force_equipe(effectif_40):
     return force_base
 
 
-def choisir_action_penalite(ecart_score, temps, essais_att, essais_def):
+def choisir_action_penalite(ecart_score, temps, essais_att, essais_def, dice=None):
     """
     Détermine si l'équipe tente les 3 points ou va en pénaltouche selon le contexte du match.
     ecart_score = score_attaquant - score_defenseur
     """
+    def tirage(p):
+        return dice.chance(p) if dice is not None else random.random() < p
+
     if temps >= 70:
         if ecart_score <= -11:
             return "PENALTOUCHE"
@@ -157,15 +164,15 @@ def choisir_action_penalite(ecart_score, temps, essais_att, essais_def):
     if temps >= 65 and (essais_att - essais_def) == 2 and ecart_score > 7:
         return "PENALTOUCHE"
     elif temps >= 50 and (essais_att - essais_def) == 2:
-        if random.random() < 0.60:
+        if tirage(0.60):
             return "PENALTOUCHE"
     elif temps >= 50 and ecart_score >= -18:
         return "PENALTOUCHE"
     elif (essais_att - essais_def) == 2:
-        if random.random() < 0.50:
+        if tirage(0.50):
             return "PENALTOUCHE"
 
-    return "PENALITE" if random.random() < 0.75 else "PENALTOUCHE"
+    return "PENALITE" if tirage(0.75) else "PENALTOUCHE"
 
 
 # Poids des secteurs selon le rôle attendu : avant = possession/pénalités,
@@ -212,6 +219,47 @@ def maj_chrono_jaunes(match, cartons, nom, duree):
 def forme_effective(forme, cartons):
     malus = 0.05 * (cartons.count_jaune + cartons.count_rouge) ** 2
     return forme * (1 - malus)
+
+
+# --- Fatigue par poste (style DOR) ---
+
+def tick_equipe(match, est_a, dt):
+    """Draine l'énergie des 15 postes d'une équipe pour une durée dt (minutes).
+    Chemin XV : drain selon Tenacity (WorkRate) et Stamina du joueur du poste.
+    Chemin effectifs-40 : drain neutre identique pour tous les postes."""
+    joueurs = match.joueurs_a if est_a else match.joueurs_b
+    energie = match.energie["a" if est_a else "b"]
+    for i in range(15):
+        if joueurs:
+            notes = joueurs[i].notes
+            drain = dt * (0.5 + notes["Tenacity"] / 100) * (1.2 - notes["Stamina"] / 200) * 0.5
+        else:
+            drain = dt * 0.125
+        energie[i] = max(0.0, energie[i] - drain)
+
+
+def fatigue_mult_equipe(match, est_a):
+    """Multiplicateur 0.72 (épuisé) .. 1.0 (frais), moyenne des 15 postes de l'équipe."""
+    energie = match.energie["a" if est_a else "b"]
+    return sum(0.72 + 0.28 * e / 100 for e in energie.values()) / 15
+
+
+def forme_equipe_effective(match, est_a):
+    """Forme réelle d'une équipe : forme de base x malus cartons x fatigue."""
+    forme = match.forme_a if est_a else match.forme_b
+    cartons = match.cartons_a if est_a else match.cartons_b
+    return forme_effective(forme, cartons) * fatigue_mult_equipe(match, est_a)
+
+
+def log_fatigue(match, est_a):
+    """Loggue les seuils de fatigue franchis (90/80/70 %) une seule fois chacun."""
+    nom = match.nom_a if est_a else match.nom_b
+    cle = "a" if est_a else "b"
+    mult = fatigue_mult_equipe(match, est_a)
+    for seuil in (0.90, 0.80, 0.70):
+        if mult <= seuil and seuil not in match.seuils_fatigue_logues[cle]:
+            match.seuils_fatigue_logues[cle].add(seuil)
+            match.log(f"{nom} commence à manquer de jus ({int(mult*100)} % d'énergie).")
 
 
 def taux_transformation(match, est_a):
@@ -442,11 +490,8 @@ def resoudre_coup_de_pied(match, intention, est_a):
         if dice.chance(reussite):
             gain = dice.gaussian(34, 7)
             avancer(match, est_a, gain)
-            forme_att = forme_effective(match.forme_a if est_a else match.forme_b,
-                                       match.cartons_a if est_a else match.cartons_b)
-            forme_def = forme_effective(match.forme_b if est_a else match.forme_a,
-                                       match.cartons_b if est_a else match.cartons_a)
-            p_duel = dice.contest_prob(forme_att, forme_def, 16)
+            p_duel = dice.contest_prob(forme_equipe_effective(match, est_a),
+                                       forme_equipe_effective(match, not est_a), 16)
             if dice.chance(p_duel):
                 match.log(f"Duel aérien gagné par {nom_att} après son coup de pied de pression.")
                 if dice.chance(0.25):
@@ -478,7 +523,8 @@ def resoudre_penalite(match, est_a):
     essais_def = s.essais_b if est_a else s.essais_a
     score_att = match.score_a if est_a else match.score_b
     score_def = match.score_b if est_a else match.score_a
-    action = choisir_action_penalite(score_att - score_def, match.temps, essais_att, essais_def)
+    action = choisir_action_penalite(score_att - score_def, match.temps, essais_att, essais_def,
+                                      dice=match.dice)
 
     if action == "PENALITE":
         tenter_penalite(match, est_a)
@@ -501,19 +547,22 @@ def phase_openplay(match):
     att, dfn = ("a", "b") if att_a else ("b", "a")
     nom_att = match.nom_a if att_a else match.nom_b
     nom_def = match.nom_b if att_a else match.nom_a
-    forme_att = forme_effective(match.forme_a if att_a else match.forme_b,
-                               match.cartons_a if att_a else match.cartons_b)
-    forme_def = forme_effective(match.forme_b if att_a else match.forme_a,
-                                match.cartons_b if att_a else match.cartons_a)
     s_att = match.secteurs_a if att_a else match.secteurs_b
     s_def = match.secteurs_b if att_a else match.secteurs_a
-    delta = forme_att - forme_def
 
     dt = max(0.2, dice.gaussian(0.55, 0.15))
     match.temps += dt
     maj_chrono_jaunes(match, match.cartons_a, match.nom_a, dt)
     maj_chrono_jaunes(match, match.cartons_b, match.nom_b, dt)
+    tick_equipe(match, True, dt)
+    tick_equipe(match, False, dt)
+    log_fatigue(match, True)
+    log_fatigue(match, False)
     match.phase += 1
+
+    forme_att = forme_equipe_effective(match, att_a)
+    forme_def = forme_equipe_effective(match, not att_a)
+    delta = forme_att - forme_def
 
     from_own = dist_from_own_line(match, att_a)
     dist_goal = dist_to_goal(match, att_a)
@@ -647,7 +696,13 @@ def resoudre_scrum(match):
         r_owner = match.forme_a if owner_a else match.forme_b
         r_opp = match.forme_b if owner_a else match.forme_a
 
-    match.temps += max(0.4, dice.gaussian(1.1, 0.3))
+    dt = max(0.4, dice.gaussian(1.1, 0.3))
+    match.temps += dt
+    tick_equipe(match, True, dt)
+    tick_equipe(match, False, dt)
+    if s_owner is None:
+        r_owner = forme_equipe_effective(match, owner_a)
+        r_opp = forme_equipe_effective(match, not owner_a)
     p = dice.contest_prob(r_owner, r_opp, 12)
 
     if dice.chance(0.14 * max(0.0, 2 * p - 1) + 0.02):
@@ -680,7 +735,13 @@ def resoudre_lineout(match):
         r_owner = match.forme_a if owner_a else match.forme_b
         r_opp = match.forme_b if owner_a else match.forme_a
 
-    match.temps += max(0.3, dice.gaussian(0.7, 0.2))
+    dt = max(0.3, dice.gaussian(0.7, 0.2))
+    match.temps += dt
+    tick_equipe(match, True, dt)
+    tick_equipe(match, False, dt)
+    if s_owner is None:
+        r_owner = forme_equipe_effective(match, owner_a)
+        r_opp = forme_equipe_effective(match, not owner_a)
     p = dice.contest_prob(r_owner, r_opp, 12)
 
     if dice.chance(0.10 * (1 - p) + 0.02):
