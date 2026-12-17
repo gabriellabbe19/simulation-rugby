@@ -550,7 +550,7 @@ def phase_openplay(match):
     s_att = match.secteurs_a if att_a else match.secteurs_b
     s_def = match.secteurs_b if att_a else match.secteurs_a
 
-    dt = max(0.2, dice.gaussian(0.55, 0.15))
+    dt = max(0.2, dice.gaussian(0.45, 0.12))
     match.temps += dt
     maj_chrono_jaunes(match, match.cartons_a, match.nom_a, dt)
     maj_chrono_jaunes(match, match.cartons_b, match.nom_b, dt)
@@ -597,9 +597,11 @@ def phase_openplay(match):
 
     # 3-4. Pénalités (hybride : delta de niveau + discipline + cumul de phase)
     disc_def = discipline_equipe(match, not att_a)
-    p_pen_def = (max(0.11, 0.22 + delta * 0.0033)
+    # Plafonné à 0.30 : au-delà, la défense faible concède mais le match doit rester
+    # un enchaînement de phases (et d'essais), pas une pénalité à chaque phase.
+    p_pen_def = min(0.30, (max(0.11, 0.22 + delta * 0.0033)
                  + max(0.0, min(0.06, (58 - disc_def) / 100 * 0.07))
-                 + 0.002 * match.phase)
+                 + 0.002 * match.phase))
     if dice.chance(p_pen_def):
         match.log(f"Faute de {nom_def} : pénalité pour {nom_att}.")
         sanctionner_faute(match, att_a)
@@ -654,9 +656,14 @@ def phase_openplay(match):
     else:
         atk_rating = forme_att
     contest_p = dice.contest_prob(atk_rating, forme_def, 16)
-    p_break = 0.035 + max(0.0, contest_p - 0.5) * 0.10
+    # Au-delà d'un écart de 15, les line-breaks se multiplient et portent loin
+    # (ex. NZ-Japon 145-17) : à delta=55, p_break ~0.25 et gain ~46 m.
+    p_break = 0.035 + max(0.0, contest_p - 0.5) * 0.10 + max(0.0, delta - 15) * 0.010
+    if dist_goal <= 25 and delta >= 20:
+        # Dans la zone d'en-but avec un gros écart : les breaks aboutissent (145-17)
+        p_break += (delta - 20) * 0.006
     if dice.chance(p_break):
-        gain = dice.gaussian(28, 10)
+        gain = dice.gaussian(28 + max(0.0, delta) / 2.5, 10)
         if dist_goal - gain <= 0:
             ajouter_essai(match, att_a, f"ESSAI après line-break de {nom_att} !")
             coup_d_envoi(match, not att_a)
@@ -674,7 +681,7 @@ def phase_openplay(match):
         return
 
     # 9. Portée normale
-    gain = max(-3.0, dice.gaussian(3.0 + delta / 12.0, 3.0))
+    gain = max(-3.0, dice.gaussian(3.0 + delta / 4.0, 3.0))
     avancer(match, att_a, gain)
     if dist_to_goal(match, att_a) <= 0:
         ajouter_essai(match, att_a, f"ESSAI pour {nom_att} !")
