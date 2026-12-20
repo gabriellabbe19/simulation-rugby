@@ -913,5 +913,9 @@ if __name__ == "__main__":
     rng = random.Random(2026)
     equipe_a = generateur.generer_equipe(rng, ratings={p: 12 for p in generateur.POSTES_TITULAIRES})
     equipe_b = generateur.generer_equipe(rng, ratings={p: 6 for p in generateur.POSTES_TITULAIRES})
-    match = simuler_match_joueurs(equipe_a, equipe_b, "Equipe 12", "Equipe 6", seed=42)
+    # Le manager désigne les rôles de chaque équipe
+    roles_a = {"buteur": equipe_a[9], "capitaine": equipe_a[7]}
+    roles_b = {"buteur": equipe_b[9], "capitaine": equipe_b[7]}
+    match = simuler_match_joueurs(equipe_a, equipe_b, "Equipe 12", "Equipe 6",
+                                  seed=42, roles_a=roles_a, roles_b=roles_b)
     afficher_journal(match)
