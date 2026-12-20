@@ -262,17 +262,28 @@ def log_fatigue(match, est_a):
             match.log(f"{nom} commence à manquer de jus ({int(mult*100)} % d'énergie).")
 
 
+def buteur_equipe(match, est_a):
+    """Joueur désigné comme buteur de l'équipe : celui qui a le meilleur
+    Goal Kick dans le XV. None sur le chemin effectifs-40."""
+    joueurs = match.joueurs_a if est_a else match.joueurs_b
+    if not joueurs:
+        return None
+    return max(joueurs, key=lambda j: j.notes["Goal Kick"])
+
+
 def taux_transformation(match, est_a):
-    s = match.secteurs_a if est_a else match.secteurs_b
-    if s and "charniere" in s:
-        return min(0.95, 0.55 + s["charniere"] / 200)
+    """Réussite de la transformation : Goal Kick du buteur + sang-froid (Composure)."""
+    b = buteur_equipe(match, est_a)
+    if b:
+        return min(0.95, 0.20 + 0.006 * b.notes["Goal Kick"] + 0.004 * b.notes["Composure"])
     return 0.75
 
 
 def taux_penalite(match, est_a):
-    s = match.secteurs_a if est_a else match.secteurs_b
-    if s and "charniere" in s:
-        return min(0.95, 0.60 + s["charniere"] / 250)
+    """Réussite de la pénalité : idem, légèrement favorisée (plus proche)."""
+    b = buteur_equipe(match, est_a)
+    if b:
+        return min(0.97, 0.25 + 0.006 * b.notes["Goal Kick"] + 0.004 * b.notes["Composure"])
     return 0.80
 
 
@@ -298,7 +309,13 @@ def moyenne_attribut(match, est_a, attribut):
 
 
 def ajouter_essai(match, est_a, message):
-    points = 5 + (2 if match.dice.chance(taux_transformation(match, est_a)) else 0)
+    buteur = buteur_equipe(match, est_a)
+    if match.dice.chance(taux_transformation(match, est_a)):
+        points = 7
+        if buteur:
+            message += f" — transformation réussie par le buteur ({buteur.poste})"
+    else:
+        points = 5
     if est_a:
         match.score_a += points
         match.stats.essais_a += 1
@@ -310,6 +327,8 @@ def ajouter_essai(match, est_a, message):
 
 def tenter_penalite(match, est_a):
     nom_att = match.nom_a if est_a else match.nom_b
+    buteur = buteur_equipe(match, est_a)
+    tireur = f" (buteur : {buteur.poste})" if buteur else ""
     if match.dice.chance(taux_penalite(match, est_a)):
         if est_a:
             match.score_a += 3
@@ -317,9 +336,9 @@ def tenter_penalite(match, est_a):
         else:
             match.score_b += 3
             match.stats.penalites_b += 1
-        match.log(f"Pénalité réussie par {nom_att}. ({match.score_a} - {match.score_b})")
+        match.log(f"Pénalité réussie par {nom_att}{tireur}. ({match.score_a} - {match.score_b})")
     else:
-        match.log(f"Pénalité manquée par {nom_att} ! ({match.score_a} - {match.score_b})")
+        match.log(f"Pénalité manquée par {nom_att}{tireur} ! ({match.score_a} - {match.score_b})")
 
 
 def tenter_drop(match, est_a):
