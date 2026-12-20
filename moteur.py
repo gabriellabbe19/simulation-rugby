@@ -93,6 +93,7 @@ class Match:
     secteurs_b: dict = None
     joueurs_a: list = None
     joueurs_b: list = None
+    roles: dict = field(default_factory=lambda: {"a": {}, "b": {}})
     journal: list = field(default_factory=list)
     # --- état v2 ---
     position: float = 50.0      # axe 0-100 ; A attaque vers 100, B vers 0
@@ -191,7 +192,7 @@ def score_secteur(secteurs, poids):
 def initialiser_match(equipe_a_40, equipe_b_40, nom_a, nom_b, avantage_domicile=True,
                       avantage_demi=False, forme_a=None, forme_b=None,
                       secteurs_a=None, secteurs_b=None, joueurs_a=None, joueurs_b=None,
-                      seed=None):
+                      roles_a=None, roles_b=None, seed=None):
     bonus_dom = 6 if avantage_domicile else 0
     bonus_demi = 3 if avantage_demi else 0
     if forme_a is None:
@@ -203,7 +204,8 @@ def initialiser_match(equipe_a_40, equipe_b_40, nom_a, nom_b, avantage_domicile=
         seed = random.randrange(1 << 31)
     return Match(nom_a=nom_a, nom_b=nom_b, forme_a=forme_a, forme_b=forme_b,
                  secteurs_a=secteurs_a, secteurs_b=secteurs_b,
-                 joueurs_a=joueurs_a, joueurs_b=joueurs_b, dice=Dice(seed))
+                 joueurs_a=joueurs_a, joueurs_b=joueurs_b,
+                 roles={"a": roles_a or {}, "b": roles_b or {}}, dice=Dice(seed))
 
 
 def maj_chrono_jaunes(match, cartons, nom, duree):
@@ -262,18 +264,24 @@ def log_fatigue(match, est_a):
             match.log(f"{nom} commence à manquer de jus ({int(mult*100)} % d'énergie).")
 
 
-def buteur_equipe(match, est_a):
-    """Joueur désigné comme buteur de l'équipe : celui qui a le meilleur
-    Goal Kick dans le XV. None sur le chemin effectifs-40."""
-    joueurs = match.joueurs_a if est_a else match.joueurs_b
-    if not joueurs:
-        return None
-    return max(joueurs, key=lambda j: j.notes["Goal Kick"])
+def attribuer_roles(joueurs):
+    """Helper OPTIONNEL : suggère des rôles d'après les notes du XV.
+    Jamais appelé automatiquement — le manager désigne lui-même les rôles
+    via roles_a / roles_b."""
+    return {
+        "buteur": max(joueurs, key=lambda j: j.notes["Goal Kick"]),
+        "capitaine": max(joueurs, key=lambda j: j.notes["Leadership"]),
+    }
+
+
+def role(match, est_a, nom_role):
+    """Rôle désigné par le manager pour cette équipe (None si non désigné)."""
+    return match.roles.get("a" if est_a else "b", {}).get(nom_role)
 
 
 def taux_transformation(match, est_a):
     """Réussite de la transformation : Goal Kick du buteur + sang-froid (Composure)."""
-    b = buteur_equipe(match, est_a)
+    b = role(match, est_a, "buteur")
     if b:
         return min(0.95, 0.20 + 0.006 * b.notes["Goal Kick"] + 0.004 * b.notes["Composure"])
     return 0.75
@@ -281,7 +289,7 @@ def taux_transformation(match, est_a):
 
 def taux_penalite(match, est_a):
     """Réussite de la pénalité : idem, légèrement favorisée (plus proche)."""
-    b = buteur_equipe(match, est_a)
+    b = role(match, est_a, "buteur")
     if b:
         return min(0.97, 0.25 + 0.006 * b.notes["Goal Kick"] + 0.004 * b.notes["Composure"])
     return 0.80
@@ -309,7 +317,7 @@ def moyenne_attribut(match, est_a, attribut):
 
 
 def ajouter_essai(match, est_a, message):
-    buteur = buteur_equipe(match, est_a)
+    buteur = role(match, est_a, "buteur")
     if match.dice.chance(taux_transformation(match, est_a)):
         points = 7
         if buteur:
@@ -327,7 +335,7 @@ def ajouter_essai(match, est_a, message):
 
 def tenter_penalite(match, est_a):
     nom_att = match.nom_a if est_a else match.nom_b
-    buteur = buteur_equipe(match, est_a)
+    buteur = role(match, est_a, "buteur")
     tireur = f" (buteur : {buteur.poste})" if buteur else ""
     if match.dice.chance(taux_penalite(match, est_a)):
         if est_a:
@@ -852,8 +860,10 @@ def simuler_match(equipe_a_40, equipe_b_40, nom_a="Équipe A", nom_b="Équipe B"
 
 
 def simuler_match_joueurs(joueurs_a, joueurs_b, nom_a="Équipe A", nom_b="Équipe B",
-                          avantage_domicile=True, avantage_demi=False, seed=None):
-    """Simule un match à partir de deux effectifs de Joueur (generateur.py)."""
+                          avantage_domicile=True, avantage_demi=False, seed=None,
+                          roles_a=None, roles_b=None):
+    """Simule un match à partir de deux effectifs de Joueur (generateur.py).
+    roles_a / roles_b : dict {nom_rôle: Joueur} désignés par le manager."""
     from generateur import notes_secteurs
     forme_a = sum(j.moyenne_generale() for j in joueurs_a) / len(joueurs_a)
     forme_b = sum(j.moyenne_generale() for j in joueurs_b) / len(joueurs_b)
@@ -861,7 +871,8 @@ def simuler_match_joueurs(joueurs_a, joueurs_b, nom_a="Équipe A", nom_b="Équip
                               avantage_domicile=avantage_domicile, avantage_demi=avantage_demi,
                               forme_a=forme_a, forme_b=forme_b,
                               secteurs_a=notes_secteurs(joueurs_a), secteurs_b=notes_secteurs(joueurs_b),
-                              joueurs_a=joueurs_a, joueurs_b=joueurs_b, seed=seed)
+                              joueurs_a=joueurs_a, joueurs_b=joueurs_b,
+                              roles_a=roles_a, roles_b=roles_b, seed=seed)
     return _jouer_match(match)
 
 
