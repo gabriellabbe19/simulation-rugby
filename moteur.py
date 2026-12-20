@@ -279,20 +279,27 @@ def role(match, est_a, nom_role):
     return match.roles.get("a" if est_a else "b", {}).get(nom_role)
 
 
-def taux_transformation(match, est_a):
-    """Réussite de la transformation : Goal Kick du buteur + sang-froid (Composure)."""
+def goal_prob(match, est_a, distance):
+    """Probabilité de réussite d'un tir aux buts à `distance` mètres.
+    Courbe logistique calibrée sur les données ouvertes (Quarrie & Hopkins 2015 :
+    72 % global, ~95 % à 20 m, ~50 % vers 45-50 m). Le buteur désigné décale la
+    courbe via son Goal Kick et son Composure (sang-froid)."""
     b = role(match, est_a, "buteur")
     if b:
-        return min(0.95, 0.20 + 0.006 * b.notes["Goal Kick"] + 0.004 * b.notes["Composure"])
-    return 0.75
+        d50 = 45 + (b.notes["Goal Kick"] - 70) * 0.30 + (b.notes["Composure"] - 70) * 0.15
+    else:
+        d50 = 45  # buteur moyen, chemin effectifs-40
+    return 1.0 / (1.0 + math.exp((distance - d50) / 8.5))
 
 
-def taux_penalite(match, est_a):
-    """Réussite de la pénalité : idem, légèrement favorisée (plus proche)."""
-    b = role(match, est_a, "buteur")
-    if b:
-        return min(0.97, 0.25 + 0.006 * b.notes["Goal Kick"] + 0.004 * b.notes["Composure"])
-    return 0.80
+def taux_transformation(match, est_a, distance=25):
+    """Transformation : tir depuis ~15-40 m selon l'endroit de l'essai."""
+    return min(0.97, goal_prob(match, est_a, distance))
+
+
+def taux_penalite(match, est_a, distance=30):
+    """Pénalité : tir depuis la marque + recul de pose (~7 m)."""
+    return min(0.97, goal_prob(match, est_a, distance))
 
 
 def discipline_equipe(match, est_a):
@@ -318,7 +325,9 @@ def moyenne_attribut(match, est_a, attribut):
 
 def ajouter_essai(match, est_a, message):
     buteur = role(match, est_a, "buteur")
-    if match.dice.chance(taux_transformation(match, est_a)):
+    # Conversion : distance selon l'endroit où l'essai a été aplati (~15-40 m)
+    dist_conv = max(15.0, min(45.0, match.dice.gaussian(25, 8)))
+    if match.dice.chance(taux_transformation(match, est_a, dist_conv)):
         points = 7
         if buteur:
             message += f" — transformation réussie par le buteur ({buteur.poste})"
@@ -333,11 +342,13 @@ def ajouter_essai(match, est_a, message):
     match.log(f"{message} ({match.score_a} - {match.score_b})")
 
 
-def tenter_penalite(match, est_a):
+def tenter_penalite(match, est_a, distance=None):
     nom_att = match.nom_a if est_a else match.nom_b
     buteur = role(match, est_a, "buteur")
     tireur = f" (buteur : {buteur.poste})" if buteur else ""
-    if match.dice.chance(taux_penalite(match, est_a)):
+    if distance is None:
+        distance = dist_to_goal(match, est_a) + 7  # recul de pose
+    if match.dice.chance(taux_penalite(match, est_a, distance)):
         if est_a:
             match.score_a += 3
             match.stats.penalites_a += 1
@@ -362,6 +373,10 @@ def tenter_drop(match, est_a):
         return False
 
     nom_att = match.nom_a if est_a else match.nom_b
+    dist = dist_to_goal(match, est_a) + 8
+    if not match.dice.chance(goal_prob(match, est_a, dist)):
+        match.log(f"DROP manqué par {nom_att} ! ({match.score_a} - {match.score_b})")
+        return False
     if est_a:
         match.score_a += 3
         match.stats.drops_a += 1
