@@ -279,16 +279,33 @@ def role(match, est_a, nom_role):
     return match.roles.get("a" if est_a else "b", {}).get(nom_role)
 
 
+def sang_froid_weight(temps):
+    """Poids du sang-froid (Composure) dans la note effective du buteur selon le
+    temps : 0 avant 38 min, croissant jusqu'à 0.75 à 80 min (pression de fin
+    de match). Le début de match ne dépend que du Goal Kick."""
+    return min(0.75, max(0.0, temps * (temps - 38) / 4480))
+
+
+def note_buteur_effective(match, est_a):
+    """Note effective du buteur à l'instant t : (1-w)*Goal Kick + w*Composure."""
+    b = role(match, est_a, "buteur")
+    if not b:
+        return None
+    w = sang_froid_weight(match.temps)
+    return (1 - w) * b.notes["Goal Kick"] + w * b.notes["Composure"]
+
+
 def goal_prob(match, est_a, distance):
     """Probabilité de réussite d'un tir aux buts à `distance` mètres.
     Courbe logistique calibrée sur les données ouvertes (Quarrie & Hopkins 2015 :
     72 % global, ~95 % à 20 m, ~50 % vers 45-50 m). Le buteur désigné décale la
-    courbe via son Goal Kick et son Composure (sang-froid)."""
-    b = role(match, est_a, "buteur")
-    if b:
-        d50 = 45 + (b.notes["Goal Kick"] - 70) * 0.30 + (b.notes["Composure"] - 70) * 0.15
-    else:
+    courbe via sa note effective (Goal Kick au début, de plus en plus de
+    Composure en fin de match)."""
+    eff = note_buteur_effective(match, est_a)
+    if eff is None:
         d50 = 45  # buteur moyen, chemin effectifs-40
+    else:
+        d50 = 45 + (eff - 70) * 0.45
     return 1.0 / (1.0 + math.exp((distance - d50) / 8.5))
 
 
