@@ -473,54 +473,112 @@ def avancer(match, est_a, metres):
     match.position = max(0.0, min(100.0, match.position))
 
 
-def coup_d_envoi(match, est_a):
-    """Coup d'envoi : le ballon est botté depuis le centre, puis réception résolue."""
+def coup_d_envoi(match, est_a, type_renvoi=None):
+    """Coup d'envoi : botté depuis le centre, puis réception résolue.
+    type_renvoi : "court" (récupérer, visée ~62/38 m), "mi" (25/75 m),
+    "long" (occupation, 15/85 m). Par défaut : heuristique selon les formes."""
+    if type_renvoi is None:
+        type_renvoi = choisir_type_renvoi(match, est_a)
     match.position = 50.0
     match.situation = "open"
     match.phase = 0
     nom = match.nom_a if est_a else match.nom_b
-    match.log(f"Coup d'envoi de {nom}.")
-    resoudre_reception(match, est_a)
+    match.log(f"Coup d'envoi de {nom} ({type_renvoi}).")
+    resoudre_reception(match, est_a, type_renvoi)
 
 
-def resoudre_reception(match, botteur_a):
-    """Réception d'un coup d'envoi : duel aérien entre le receveur (secteur arrière)
-    et le botteur (charnière). Issues :
-    - réception propre : le receveur garde le ballon, avancé vers 70-80 m ;
-    - ballon récupéré par le botteur (rebond) vers 55-60 m ;
-    - touche directe : lineout à la ligne médiane pour l'équipe qui reçoit."""
+# Distance visée depuis le centre (50 m) selon le type de renvoi
+CIBLES_RENVOI = {"court": 12, "mi": 25, "long": 35}
+
+
+def choisir_type_renvoi(match, est_a):
+    """Heuristique : le botteur tente de récupérer (court) s'il est nettement
+    supérieur, mi-distance s'il est légèrement supérieur, sinon long."""
+    f_bot = forme_equipe_effective(match, est_a)
+    f_rec = forme_equipe_effective(match, not est_a)
+    if f_bot - f_rec >= 8:
+        return "court"
+    if f_bot - f_rec >= 2:
+        return "mi"
+    return "long"
+
+
+def moyenne_ailiers(match, est_a, attribut):
+    """Moyenne d'un attribut sur les ailiers du XV (poste 'ailier')."""
+    joueurs = match.joueurs_a if est_a else match.joueurs_b
+    if not joueurs:
+        return moyenne_attribut(match, est_a, attribut)
+    ailiers = [j for j in joueurs if j.poste == "ailier"]
+    if not ailiers:
+        return moyenne_attribut(match, est_a, attribut)
+    attr = TRAD_ATTRIBUT.get(attribut, attribut)
+    return sum(j.notes[attr] for j in ailiers) / len(ailiers)
+
+
+def resoudre_reception(match, botteur_a, type_renvoi):
+    """Réception d'un coup d'envoi.
+
+    1. Atterrissage = gaussienne autour de la cible du type de renvoi ; plus le
+       buteur (role 'buteur') a un Goal Kick élevé, plus la distribution est étroite.
+    2. Duel aérien si le ballon atterrit assez loin : le seuil dépend du Goal Kick
+       du botteur (tir haut) et de la Speed des ailiers receveurs (ex. botteur et
+       ailiers élites -> duel possible jusqu'à ~15/85 m).
+    3. Résolution du duel : proba de récupération par le botteur selon la distance
+       du duel et le Handling/Skill des ailiers du botteur vs ceux du receveur.
+    4. Sinon ballon au sol : renvoi court -> le botteur peut tenter de récupérer ;
+       sinon le receveur ramasse. Touche directe -> lineout à 50 m pour le receveur.
+    """
     dice = match.dice
     recv_a = not botteur_a
-    s_r = match.secteurs_a if recv_a else match.secteurs_b
-    s_b = match.secteurs_a if botteur_a else match.secteurs_b
-    r_recv = s_r["arriere"] if s_r and "arriere" in s_r else (match.forme_a if recv_a else match.forme_b)
-    r_bot = s_b["charniere"] if s_b and "charniere" in s_b else (match.forme_a if botteur_a else match.forme_b)
-    p = dice.contest_prob(r_recv, r_bot, 16)  # proba de réception propre
+    b = role(match, botteur_a, "buteur")
+    gk = b.notes["Goal Kick"] if b else 60
+    sens = 1 if botteur_a else -1  # le botteur A tire vers 100, le botteur B vers 0
+
+    # 1. Atterrissage
+    ecart_cible = CIBLES_RENVOI[type_renvoi]
+    std = max(2.5, 12 - gk / 10)  # buteur doué = distribution étroite
+    landing = max(0.0, min(100.0, 50 + sens * max(0.0, dice.gaussian(ecart_cible, std))))
+    match.position = landing
+    dist_duel = abs(landing - 50)
 
     nom_b = match.nom_a if botteur_a else match.nom_b
     nom_r = match.nom_b if botteur_a else match.nom_a
-    sens = 1 if botteur_a else -1  # le botteur A tire vers 100, le botteur B vers 0
 
-    if dice.chance(0.10 + 0.20 * (1 - p)):  # touche directe (plus fréquente si réception faible)
+    # touche directe (atterrissage limite ou aléa)
+    if landing <= 0.5 or landing >= 99.5 or dice.chance(0.05):
         match.situation = "lineout"
         match.owner_setpiece = "a" if recv_a else "b"
         match.position = 50.0
         match.phase = 0
-        match.log(f"Coup d'envoi de {nom_b} sorti directement en touche : lineout pour {nom_r} à 50 m.")
+        match.log(f"Coup d'envoi de {nom_b} ({type_renvoi}) sorti en touche : lineout pour {nom_r} à 50 m.")
         return
-    if dice.chance(p):  # réception propre
-        match.possession = "a" if recv_a else "b"
-        match.position = max(0.0, min(100.0, 50 + sens * dice.gaussian(25, 5)))
-        match.situation = "open"
-        match.phase = 0
-        match.log(f"Réception propre du coup d'envoi par {nom_r} (ligne des {match.position:.0f} m).")
-        return
-    # ballon récupéré par le botteur
-    match.possession = "a" if botteur_a else "b"
-    match.position = max(0.0, min(100.0, 50 + sens * dice.gaussian(8, 3)))
+
+    # 2. Seuil de duel aérien : tir haut (GK) + ailiers rapides
+    vitesse_recv = moyenne_ailiers(match, recv_a, "Speed")
+    seuil_duel = 20 + (gk - 60) * 0.3 + (vitesse_recv - 60) * 0.2
+
+    if dist_duel >= seuil_duel:
+        # 3. Duel aérien : Skill + Positioning (se placer sous le ballon) des ailiers
+        # des deux côtés, modulé par la distance du duel
+        hk_bot = (moyenne_ailiers(match, botteur_a, "Skill") + moyenne_ailiers(match, botteur_a, "Positioning")) / 2
+        hk_rec = (moyenne_ailiers(match, recv_a, "Skill") + moyenne_ailiers(match, recv_a, "Positioning")) / 2
+        p_recup = dice.contest_prob(hk_bot + (dist_duel - seuil_duel) * 0.1, hk_rec, 12)
+        if dice.chance(p_recup):
+            match.possession = "a" if botteur_a else "b"
+            match.log(f"Duel aérien gagné par {nom_b} sur son coup d'envoi {type_renvoi} (ligne des {landing:.0f} m) !")
+        else:
+            match.possession = "a" if recv_a else "b"
+            match.log(f"Duel aérien perdu par {nom_b} : {nom_r} récupère à la ligne des {landing:.0f} m.")
+    else:
+        # 4. Ballon au sol
+        if type_renvoi == "court" and dice.chance(0.45):
+            match.possession = "a" if botteur_a else "b"
+            match.log(f"{nom_b} récupère son renvoi court au sol (ligne des {landing:.0f} m) !")
+        else:
+            match.possession = "a" if recv_a else "b"
+            match.log(f"{nom_r} ramasse le coup d'envoi {type_renvoi} de {nom_b} (ligne des {landing:.0f} m).")
     match.situation = "open"
     match.phase = 0
-    match.log(f"Ballon récupéré par {nom_b} sur son coup d'envoi (ligne des {match.position:.0f} m) !")
 
 
 def passer_en_touche(match, est_a_throw):
