@@ -474,12 +474,53 @@ def avancer(match, est_a, metres):
 
 
 def coup_d_envoi(match, est_a):
-    match.possession = "a" if est_a else "b"
+    """Coup d'envoi : le ballon est botté depuis le centre, puis réception résolue."""
     match.position = 50.0
     match.situation = "open"
     match.phase = 0
     nom = match.nom_a if est_a else match.nom_b
     match.log(f"Coup d'envoi de {nom}.")
+    resoudre_reception(match, est_a)
+
+
+def resoudre_reception(match, botteur_a):
+    """Réception d'un coup d'envoi : duel aérien entre le receveur (secteur arrière)
+    et le botteur (charnière). Issues :
+    - réception propre : le receveur garde le ballon, avancé vers 70-80 m ;
+    - ballon récupéré par le botteur (rebond) vers 55-60 m ;
+    - touche directe : lineout à la ligne médiane pour l'équipe qui reçoit."""
+    dice = match.dice
+    recv_a = not botteur_a
+    s_r = match.secteurs_a if recv_a else match.secteurs_b
+    s_b = match.secteurs_a if botteur_a else match.secteurs_b
+    r_recv = s_r["arriere"] if s_r and "arriere" in s_r else (match.forme_a if recv_a else match.forme_b)
+    r_bot = s_b["charniere"] if s_b and "charniere" in s_b else (match.forme_a if botteur_a else match.forme_b)
+    p = dice.contest_prob(r_recv, r_bot, 16)  # proba de réception propre
+
+    nom_b = match.nom_a if botteur_a else match.nom_b
+    nom_r = match.nom_b if botteur_a else match.nom_a
+    sens = 1 if botteur_a else -1  # le botteur A tire vers 100, le botteur B vers 0
+
+    if dice.chance(0.10 + 0.20 * (1 - p)):  # touche directe (plus fréquente si réception faible)
+        match.situation = "lineout"
+        match.owner_setpiece = "a" if recv_a else "b"
+        match.position = 50.0
+        match.phase = 0
+        match.log(f"Coup d'envoi de {nom_b} sorti directement en touche : lineout pour {nom_r} à 50 m.")
+        return
+    if dice.chance(p):  # réception propre
+        match.possession = "a" if recv_a else "b"
+        match.position = max(0.0, min(100.0, 50 + sens * dice.gaussian(25, 5)))
+        match.situation = "open"
+        match.phase = 0
+        match.log(f"Réception propre du coup d'envoi par {nom_r} (ligne des {match.position:.0f} m).")
+        return
+    # ballon récupéré par le botteur
+    match.possession = "a" if botteur_a else "b"
+    match.position = max(0.0, min(100.0, 50 + sens * dice.gaussian(8, 3)))
+    match.situation = "open"
+    match.phase = 0
+    match.log(f"Ballon récupéré par {nom_b} sur son coup d'envoi (ligne des {match.position:.0f} m) !")
 
 
 def passer_en_touche(match, est_a_throw):
