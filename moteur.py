@@ -94,6 +94,7 @@ class Match:
     joueurs_a: list = None
     joueurs_b: list = None
     roles: dict = field(default_factory=lambda: {"a": {}, "b": {}})
+    callback_renvoi: object = None  # callable(match, est_a) -> "court"|"mi"|"long" (joueur humain)
     journal: list = field(default_factory=list)
     # --- état v2 ---
     position: float = 50.0      # axe 0-100 ; A attaque vers 100, B vers 0
@@ -192,7 +193,7 @@ def score_secteur(secteurs, poids):
 def initialiser_match(equipe_a_40, equipe_b_40, nom_a, nom_b, avantage_domicile=True,
                       avantage_demi=False, forme_a=None, forme_b=None,
                       secteurs_a=None, secteurs_b=None, joueurs_a=None, joueurs_b=None,
-                      roles_a=None, roles_b=None, seed=None):
+                      roles_a=None, roles_b=None, seed=None, callback_renvoi=None):
     bonus_dom = 6 if avantage_domicile else 0
     bonus_demi = 3 if avantage_demi else 0
     if forme_a is None:
@@ -205,7 +206,8 @@ def initialiser_match(equipe_a_40, equipe_b_40, nom_a, nom_b, avantage_domicile=
     return Match(nom_a=nom_a, nom_b=nom_b, forme_a=forme_a, forme_b=forme_b,
                  secteurs_a=secteurs_a, secteurs_b=secteurs_b,
                  joueurs_a=joueurs_a, joueurs_b=joueurs_b,
-                 roles={"a": roles_a or {}, "b": roles_b or {}}, dice=Dice(seed))
+                 roles={"a": roles_a or {}, "b": roles_b or {}}, dice=Dice(seed),
+                 callback_renvoi=callback_renvoi)
 
 
 def maj_chrono_jaunes(match, cartons, nom, duree):
@@ -477,8 +479,10 @@ def coup_d_envoi(match, est_a, type_renvoi=None):
     """Coup d'envoi : botté depuis le centre, puis réception résolue.
     type_renvoi : "court" (récupérer, visée ~62/38 m), "mi" (25/75 m),
     "long" (occupation, 15/85 m). Par défaut : heuristique selon les formes."""
-    if type_renvoi is None:
-        type_renvoi = choisir_type_renvoi(match, est_a)
+    if type_renvoi is None and match.callback_renvoi is not None:
+        type_renvoi = match.callback_renvoi(match, est_a)  # choix du joueur humain
+    if type_renvoi not in CIBLES_RENVOI:
+        type_renvoi = choisir_type_renvoi(match, est_a)    # sinon heuristique automatique
     match.position = 50.0
     match.situation = "open"
     match.phase = 0
@@ -992,9 +996,11 @@ def simuler_match(equipe_a_40, equipe_b_40, nom_a="Équipe A", nom_b="Équipe B"
 
 def simuler_match_joueurs(joueurs_a, joueurs_b, nom_a="Équipe A", nom_b="Équipe B",
                           avantage_domicile=True, avantage_demi=False, seed=None,
-                          roles_a=None, roles_b=None):
+                          roles_a=None, roles_b=None, callback_renvoi=None):
     """Simule un match à partir de deux effectifs de Joueur (generateur.py).
-    roles_a / roles_b : dict {nom_rôle: Joueur} désignés par le manager."""
+    roles_a / roles_b : dict {nom_rôle: Joueur} désignés par le manager.
+    callback_renvoi : callable(match, est_a) -> "court"|"mi"|"long", appelé à chaque
+    coup d'envoi (ex. input() pour un joueur humain ; None = heuristique auto)."""
     from generateur import notes_secteurs
     forme_a = sum(j.moyenne_generale() for j in joueurs_a) / len(joueurs_a)
     forme_b = sum(j.moyenne_generale() for j in joueurs_b) / len(joueurs_b)
@@ -1003,7 +1009,8 @@ def simuler_match_joueurs(joueurs_a, joueurs_b, nom_a="Équipe A", nom_b="Équip
                               forme_a=forme_a, forme_b=forme_b,
                               secteurs_a=notes_secteurs(joueurs_a), secteurs_b=notes_secteurs(joueurs_b),
                               joueurs_a=joueurs_a, joueurs_b=joueurs_b,
-                              roles_a=roles_a, roles_b=roles_b, seed=seed)
+                              roles_a=roles_a, roles_b=roles_b, seed=seed,
+                              callback_renvoi=callback_renvoi)
     return _jouer_match(match)
 
 
